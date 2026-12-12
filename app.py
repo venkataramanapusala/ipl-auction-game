@@ -1700,6 +1700,12 @@ def _export_season_json():
 
 def _import_season_json(raw_text):
     data = json.loads(raw_text)
+    data.setdefault("renewal_negotiations", {})
+    data.setdefault("renewal_completed_teams", [])
+    data.setdefault("offseason_renewals_prepared", False)
+    for team in data.get("teams", []):
+        for player in team.get("squad", []):
+            player.setdefault("contract_years_remaining", 1)
     for k, v in data.items():
         st.session_state[k] = v
 
@@ -2802,7 +2808,10 @@ elif st.session_state.game_stage == "dashboard":
                         <span class="p-name">{p['name']}</span>{tag}
                         <span class="p-role">{p['role']}</span>
                     </div>
-                    <div class="p-ratings">BAT {p['batting_rating']} · BOWL {p['bowling_rating']}</div>
+                    <div class="p-ratings">
+                        BAT {p['batting_rating']} · BOWL {p['bowling_rating']} ·
+                        CONTRACT {p.get('contract_years_remaining', 1)}y
+                    </div>
                 </div>""",
                 unsafe_allow_html=True,
             )
