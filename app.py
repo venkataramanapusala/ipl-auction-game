@@ -349,6 +349,12 @@ if "hall_of_fame" not in st.session_state:
     st.session_state.hall_of_fame = []
 if "trade_log" not in st.session_state:
     st.session_state.trade_log = []
+if "renewal_negotiations" not in st.session_state:
+    st.session_state.renewal_negotiations = {}
+if "renewal_completed_teams" not in st.session_state:
+    st.session_state.renewal_completed_teams = []
+if "offseason_renewals_prepared" not in st.session_state:
+    st.session_state.offseason_renewals_prepared = False
 
 
 # --- GENERATE DOUBLE ROUND-ROBIN FIXTURES ---
@@ -851,7 +857,7 @@ def ai_build_playing_xi(team, venue=None):
         team["impact_player"] = None
         return
 
-    selected = []
+    selected = [p for p in squad if p.get("contract_role_expectation") == "First XI"]
     wicketkeepers = sorted([p for p in squad if p.get("role") == "Wicket-Keeper"], key=lambda p: p.get("batting_rating", 0), reverse=True)
     batsmen = sorted([p for p in squad if p.get("role") == "Batsman"], key=lambda p: p.get("batting_rating", 0), reverse=True)
     bowlers = sorted([p for p in squad if p.get("role") == "Bowler"], key=lambda p: p.get("bowling_rating", 0), reverse=True)
@@ -866,7 +872,8 @@ def ai_build_playing_xi(team, venue=None):
     for player in selected:
         if player not in unique:
             unique.append(player)
-    selected = unique[:11]
+    mandatory = [p for p in unique if p.get("contract_role_expectation") == "First XI"]
+    selected = (mandatory + [p for p in unique if p not in mandatory])[:11]
 
     remaining = [p for p in squad if p not in selected]
     remaining.sort(key=lambda p: ai_player_value(team, p, venue), reverse=True)
@@ -1090,40 +1097,24 @@ def generate_ai_trade_offers_for_matchday():
 
 
 def process_trade_offer_expiries():
-    """AI-initiated offers left unanswered past their deadline go through
-    anyway on the originally proposed terms — respond, or lose the player."""
+    """Expire unanswered AI offers without moving anyone; trades need consent."""
     current_day = st.session_state.match_day
     still_pending = []
     for offer in st.session_state.pending_trade_offers:
-        if offer.get("offering_is_ai") and offer.get("expires_matchday", 10**9) <= current_day:
-            bot = next((t for t in st.session_state.teams if t["team_name"] == offer["offering_team"]), None)
-            human = next((t for t in st.session_state.teams if t["team_name"] == offer["target_team"]), None)
-            offer_p = next((p for p in bot["squad"] if p["name"] == offer["offered_player"]), None) if bot else None
-            req_p = next((p for p in human["squad"] if p["name"] == offer["requested_player"]), None) if human else None
-            if bot and human and offer_p and req_p:
-                ok, _ = execute_trade(bot, human, offer_p, req_p, offer["cash"])
-                if ok:
-                    st.session_state.trade_log.append({
-                        "matchday": current_day,
-                        "from_team": bot["team_name"],
-                        "to_team": human["team_name"],
-                        "offered": offer["offered_player"],
-                        "requested": offer["requested_player"],
-                        "cash": offer["cash"],
-                        "status": "auto-executed",
-                        "message": (
-                            f"⏰ No response in time — {bot['team_name']} completed the"
-                            f" move for {req_p['name']} on the original terms."
-                        ),
-                    })
-                    st.session_state.match_history.append({
-                        "type": "TRADE",
-                        "date": f"Matchday {current_day}",
-                        "headline": f"{bot['team_name']} pry {req_p['name']} away from {human['team_name']}",
-                        "body": "The offer went unanswered, so the deal simply went through.",
-                    })
-                    continue
-        still_pending.append(offer)
+        expired = offer.get("offering_is_ai") and offer.get("expires_matchday", 10**9) <= current_day
+        if expired:
+            st.session_state.trade_log.append({
+                "matchday": current_day,
+                "from_team": offer.get("offering_team", "Unknown"),
+                "to_team": offer.get("target_team", "Unknown"),
+                "offered": offer.get("offered_player", ""),
+                "requested": offer.get("requested_player", ""),
+                "cash": offer.get("cash", 0),
+                "status": "expired",
+                "message": "Trade proposal expired without agreement; no players moved.",
+            })
+        else:
+            still_pending.append(offer)
     st.session_state.pending_trade_offers = still_pending
 
 
@@ -1133,6 +1124,14 @@ def execute_trade(team_a, team_b, player_a, player_b, cash):
         return False, "One of the selected players is no longer available."
     if cash < 0 or team_a.get("purse", 0) < cash:
         return False, "The offering team cannot afford the cash component."
+    if player_has_contract(player_a):
+        accepted, explanation = player_accepts_trade(player_a, team_b)
+        if not accepted:
+            return False, explanation
+    if player_has_contract(player_b):
+        accepted, explanation = player_accepts_trade(player_b, team_a)
+        if not accepted:
+            return False, explanation
     if len(team_a.get("squad", [])) >= AI_MAX_SQUAD_SIZE and player_a not in team_a.get("squad", []):
         return False, "The offering team squad is full."
     if len(team_b.get("squad", [])) >= AI_MAX_SQUAD_SIZE and player_b not in team_b.get("squad", []):
@@ -1233,9 +1232,84 @@ def generate_youth_prospect():
     }
 
 
+def retention_fee_estimate(player):
+    """Estimate a one-time retention fee in lakh from ability and last-season output."""
+    role = player.get("role")
+    rating = (
+        player.get("bowling_rating", 50) if role == "Bowler"
+        else (player.get("batting_rating", 50) + player.get("bowling_rating", 50)) / 2
+        if role == "All-Rounder" else player.get("batting_rating", 50)
+    )
+    runs = st.session_state.stats_runs.get(player.get("name"), 0)
+    wickets = st.session_state.stats_wickets.get(player.get("name"), 0)
+    performance = min(90, runs * 0.12 + wickets * 2.5)
+    return max(20, int(round((rating * 1.15 + performance) / 10) * 10))
+
+
+def player_renewal_expectations(team, player, years, offer, promised_role):
+    fee = retention_fee_estimate(player)
+    required_fee = int(round(fee * (1 + max(0, years - 2) * 0.06)))
+    games = max(1, team.get("wins", 0) + team.get("losses", 0))
+    win_rate = team.get("wins", 0) / games
+    champion = st.session_state.playoffs.get("champion") == team.get("team_name")
+    if champion:
+        required_fee = max(20, int(round(required_fee * 0.92)))
+    elif win_rate < 0.35:
+        required_fee = int(round(required_fee * 1.15))
+    xi_names = {p.get("name") for p in team.get("playing_11", [])}
+    role_counts = ai_role_counts(team)
+    if player.get("name") in xi_names:
+        required_role = "Rotation"
+    elif (player.get("batting_rating", 0) >= 85 or player.get("bowling_rating", 0) >= 85) and role_counts.get(player.get("role"), 0) < 3:
+        required_role = "First XI"
+    elif player.get("batting_rating", 0) >= 85 or player.get("bowling_rating", 0) >= 85:
+        required_role = "Rotation"
+    else:
+        required_role = "Squad Player"
+    rank = {"Squad Player": 0, "Rotation": 1, "First XI": 2}
+    reason = None
+    if rank.get(promised_role, 0) < rank.get(required_role, 0):
+        reason = f"I want a {required_role.lower()} role so I can get enough playing time."
+    elif win_rate < 0.25 and not champion and rank.get(promised_role, 0) < 2:
+        reason = "I want a First XI role before I commit to a team with poor recent results."
+    elif offer < required_fee:
+        reason = f"The offer is below my valuation of ₹{required_fee} lakh."
+    return reason is None, required_fee, required_role, reason
+
+
+def player_accepts_trade(player, destination):
+    """A contracted player can refuse a move that harms their prospects."""
+    current_team = next((t for t in st.session_state.teams if player in t.get("squad", [])), None)
+    if current_team is None:
+        return True, "Player has no current squad contract."
+    destination_need = ai_team_needs(destination).get(player.get("role"), 0)
+    current_need = ai_team_needs(current_team).get(player.get("role"), 0)
+    destination_count = ai_role_counts(destination).get(player.get("role"), 0)
+    if destination_count >= 5 and destination_need < current_need:
+        return False, f"{player['name']} rejected the trade because the new squad offers less playing time."
+    current_games = max(1, current_team.get("wins", 0) + current_team.get("losses", 0))
+    new_games = max(1, destination.get("wins", 0) + destination.get("losses", 0))
+    if destination.get("wins", 0) / new_games + 0.25 < current_team.get("wins", 0) / current_games and destination_need <= current_need:
+        return False, f"{player['name']} rejected the trade because they prefer their current team's prospects and role."
+    return True, f"{player['name']} agreed to the trade."
+
+
+def player_has_contract(player):
+    return int(player.get("contract_years_remaining", 1)) > 0
+
+
+def begin_player_contract(player):
+    """Give a newly auctioned or signed player a first one-season contract."""
+    if int(player.get("contract_years_remaining", 0)) <= 0:
+        player["contract_years_remaining"] = 1
+    else:
+        player.setdefault("contract_years_remaining", 1)
+    player.pop("_renewed_this_offseason", None)
+    return player
+
+
 def start_new_season():
-    """Crown the champion, age/retire the player pool, refresh the draft
-    board with youth prospects, and reset league state for a fresh season."""
+    """Age players, release expired contracts into the free-agent auction, and begin the next campaign."""
     # Bank career totals onto each player before the season stats reset.
     all_current_players = []
     for t in st.session_state.teams:
@@ -1257,9 +1331,14 @@ def start_new_season():
 
     # Age every player, develop youth, decline veterans, and retire the old guard.
     retired_this_season = []
+    expired_contracts = []
     for t in st.session_state.teams:
         survivors = []
         for p in t["squad"]:
+            if p.pop("_renewed_this_offseason", False):
+                pass
+            elif int(p.get("contract_years_remaining", 1)) > 0:
+                p["contract_years_remaining"] = int(p.get("contract_years_remaining", 1)) - 1
             age_and_develop_player(p)
             if player_should_retire(p):
                 retired_this_season.append({
@@ -1270,6 +1349,8 @@ def start_new_season():
                     "career_wickets": p.get("career_wickets", 0),
                     "season": st.session_state.season_number,
                 })
+            elif int(p.get("contract_years_remaining", 0)) <= 0:
+                expired_contracts.append(p)
             else:
                 survivors.append(p)
         t["squad"] = survivors
@@ -1278,7 +1359,8 @@ def start_new_season():
 
     st.session_state.hall_of_fame.extend(retired_this_season)
 
-    # Refresh the free-agent pool: age/retire leftovers, then top up with youth.
+    # Expiring contracts and current free agents enter the pre-season auction.
+    st.session_state.unsold_pool.extend(expired_contracts)
     st.session_state.unsold_pool = [
         p for p in st.session_state.unsold_pool if not player_should_retire(p)
     ]
@@ -1312,6 +1394,17 @@ def start_new_season():
     st.session_state.current_venue = random.choice(VENUES)
     st.session_state.season_number += 1
     st.session_state.current_tab = "Home"
+    st.session_state.player_pool = list(st.session_state.unsold_pool)
+    random.shuffle(st.session_state.player_pool)
+    st.session_state.unsold_pool = []
+    st.session_state.auction_index = 0
+    st.session_state.current_bid = 0
+    st.session_state.highest_bidder = None
+    st.session_state.timer_seconds = 4
+    st.session_state.game_stage = "auction"
+    st.session_state.renewal_completed_teams = []
+    st.session_state.renewal_negotiations = {}
+    st.session_state.offseason_renewals_prepared = False
 
     return retired_this_season
 
@@ -1595,6 +1688,8 @@ SAVE_STATE_KEYS = [
     "current_venue", "bg_simulated_day", "playoffs", "unsold_pool",
     "selected_human_idx", "timer_seconds", "pending_trade_offers",
     "season_number", "hall_of_fame", "trade_log",
+    "renewal_negotiations", "renewal_completed_teams",
+    "offseason_renewals_prepared",
 ]
 
 
@@ -1605,6 +1700,12 @@ def _export_season_json():
 
 def _import_season_json(raw_text):
     data = json.loads(raw_text)
+    data.setdefault("renewal_negotiations", {})
+    data.setdefault("renewal_completed_teams", [])
+    data.setdefault("offseason_renewals_prepared", False)
+    for team in data.get("teams", []):
+        for player in team.get("squad", []):
+            player.setdefault("contract_years_remaining", 1)
     for k, v in data.items():
         st.session_state[k] = v
 
@@ -1762,7 +1863,7 @@ elif st.session_state.game_stage == "auction":
                 ai_team = ai_choose_fast_track_team(curr_p)
                 if ai_team:
                     ai_team["purse"] -= curr_p["base_price"]
-                    ai_team["squad"].append(curr_p)
+                    ai_team["squad"].append(begin_player_contract(curr_p))
                 else:
                     human_candidates = [
                         t for t in st.session_state.teams
@@ -1771,7 +1872,7 @@ elif st.session_state.game_stage == "auction":
                     if human_candidates:
                         assigned = min(human_candidates, key=lambda t: len(t["squad"]))
                         assigned["purse"] -= curr_p["base_price"]
-                        assigned["squad"].append(curr_p)
+                        assigned["squad"].append(begin_player_contract(curr_p))
                     else:
                         st.session_state.unsold_pool.append(curr_p)
                 st.session_state.auction_index += 1
@@ -1786,7 +1887,7 @@ elif st.session_state.game_stage == "auction":
                 st.session_state.highest_bidder["purse"] -= (
                     st.session_state.current_bid
                 )
-                st.session_state.highest_bidder["squad"].append(player)
+                st.session_state.highest_bidder["squad"].append(begin_player_contract(player))
             else:
                 assigned = ai_choose_fast_track_team(player)
                 if assigned is None:
@@ -1797,7 +1898,7 @@ elif st.session_state.game_stage == "auction":
                     assigned = min(cb, key=lambda t: len(t["squad"])) if cb else None
                 if assigned:
                     assigned["purse"] -= player["base_price"]
-                    assigned["squad"].append(player)
+                    assigned["squad"].append(begin_player_contract(player))
                 else:
                     st.session_state.unsold_pool.append(player)
             st.session_state.auction_index += 1
@@ -2351,27 +2452,188 @@ elif st.session_state.game_stage == "dashboard":
             st.markdown("---")
             st.markdown("### 🚀 Ready for Next Year?")
             st.caption(
-                "Starting a new season ages every player a year (young players"
-                " develop, veterans decline and some retire), tops up every"
-                " purse, clears injuries/form, and generates a fresh"
-                " double round-robin schedule. Your squads carry over."
+                "Starting a new season opens contract renewals before the auction. "
+                "Expired players who are not retained enter the free-agent auction."
             )
-            if st.button(
-                f"🏆 Start Season {st.session_state.season_number + 1}",
-                type="primary",
-                use_container_width=True,
-            ):
-                retired = start_new_season()
-                if retired:
-                    names = ", ".join(r["name"] for r in retired[:8])
-                    more = f" (+{len(retired) - 8} more)" if len(retired) > 8 else ""
-                    st.session_state.match_history.append({
-                        "type": "RETIREMENT",
-                        "date": f"Season {st.session_state.season_number - 1} Offseason",
-                        "headline": f"{len(retired)} player(s) retired: {names}{more}",
-                        "body": "The offseason claims another generation of stars.",
-                    })
-                st.rerun()
+
+            if not st.session_state.offseason_renewals_prepared:
+                for team in st.session_state.teams:
+                    if team.get("is_human"):
+                        continue
+                    for player in list(team.get("squad", [])):
+                        if int(player.get("contract_years_remaining", 1)) > 1:
+                            continue
+                        years = 2 if player.get("batting_rating", 0) + player.get("bowling_rating", 0) >= 170 else 1
+                        role = "First XI" if player in team.get("playing_11", []) else "Rotation"
+                        fee = retention_fee_estimate(player)
+                        accepted, _, _, _ = player_renewal_expectations(team, player, years, fee, role)
+                        if accepted and team.get("purse", 0) >= fee:
+                            team["purse"] -= fee
+                            player["contract_years_remaining"] = years
+                            player["contract_role_expectation"] = role
+                            player["last_retention_fee"] = fee
+                            player["_renewed_this_offseason"] = True
+                st.session_state.offseason_renewals_prepared = True
+
+            st.markdown("### 📝 Contract Renewal Window")
+            st.caption(
+                "Choose which expiring players to retain. Pay a one-time fee from your purse. "
+                "Negotiate for up to three rounds; players can ask for a higher fee or a bigger role."
+            )
+            renewal_humans = [t for t in st.session_state.teams if t.get("is_human")]
+            completed = set(st.session_state.renewal_completed_teams)
+            if user_team:
+                expiring = [
+                    p for p in user_team.get("squad", [])
+                    if int(p.get("contract_years_remaining", 1)) <= 1
+                ]
+                if user_team["team_name"] in completed:
+                    st.success(f"{user_team['team_name']} has completed renewal talks.")
+                elif not expiring:
+                    st.info("No contracts are expiring for this team.")
+                    if st.button("Complete Renewal Window", key="complete_empty_renewals"):
+                        st.session_state.renewal_completed_teams.append(user_team["team_name"])
+                        st.rerun()
+                else:
+                    expiring_by_name = {p["name"]: p for p in expiring}
+                    player_name = st.selectbox(
+                        "Choose an expiring player",
+                        list(expiring_by_name),
+                        key=f"renewal_player_{user_team['team_name']}",
+                    )
+                    player = expiring_by_name[player_name]
+                    talk_key = f"{user_team['team_name']}::{player_name}"
+                    talk = st.session_state.renewal_negotiations.get(talk_key, {})
+                    estimate = retention_fee_estimate(player)
+                    st.write(
+                        f"**{player_name}** · {player.get('role')} · BAT {player.get('batting_rating')} / "
+                        f"BOWL {player.get('bowling_rating')} · estimated renewal value ₹{estimate} lakh"
+                    )
+                    years = st.selectbox(
+                        "Contract length (years)",
+                        [1, 2, 3, 4, 5],
+                        key=f"renewal_years_{talk_key}",
+                    )
+                    role_options = ["Squad Player", "Rotation", "First XI"]
+                    default_role = talk.get("counter_role", "Squad Player")
+                    if default_role not in role_options:
+                        default_role = "Squad Player"
+                    role_promise = st.selectbox(
+                        "Promised squad role",
+                        role_options,
+                        index=role_options.index(default_role),
+                        key=f"renewal_role_{talk_key}",
+                    )
+                    max_offer = max(20, int(user_team.get("purse", 0)))
+                    offer = st.number_input(
+                        "One-time offer (₹ lakh)",
+                        min_value=20,
+                        max_value=max_offer,
+                        value=min(estimate, max_offer),
+                        step=10,
+                        key=f"renewal_offer_{talk_key}",
+                    )
+                    rounds = int(talk.get("rounds_used", 0))
+                    if talk.get("counter_fee"):
+                        st.info(
+                            f"Counteroffer: ₹{talk['counter_fee']} lakh for "
+                            f"{talk.get('counter_years', years)} year(s), "
+                            f"{talk.get('counter_role', 'Rotation')} role. "
+                            f"{talk.get('reason', '')}"
+                        )
+                        accept_col, decline_col = st.columns(2)
+                        with accept_col:
+                            if st.button(
+                                "✅ Accept Counteroffer",
+                                key=f"renew_accept_counter_{talk_key}",
+                                disabled=user_team.get("purse", 0) < talk["counter_fee"],
+                            ):
+                                player["contract_years_remaining"] = int(talk.get("counter_years", 1))
+                                player["contract_role_expectation"] = talk.get("counter_role", "Rotation")
+                                player["last_retention_fee"] = int(talk["counter_fee"])
+                                player["_renewed_this_offseason"] = True
+                                user_team["purse"] -= int(talk["counter_fee"])
+                                st.session_state.renewal_negotiations.pop(talk_key, None)
+                                st.success(f"{player_name} accepted the renewal.")
+                                st.rerun()
+                        with decline_col:
+                            if st.button("❌ End Talks", key=f"renew_end_talks_{talk_key}"):
+                                st.session_state.renewal_negotiations.pop(talk_key, None)
+                                st.warning(f"Talks ended. {player_name} will enter the auction if not retained.")
+                                st.rerun()
+
+                    if rounds < 3:
+                        if st.button(
+                            f"🤝 Make Offer (round {rounds + 1}/3)",
+                            key=f"renew_offer_{talk_key}",
+                            type="primary",
+                            disabled=int(user_team.get("purse", 0)) < int(offer),
+                        ):
+                            accepted, counter_fee, counter_role, reason = player_renewal_expectations(
+                                user_team, player, years, int(offer), role_promise
+                            )
+                            rounds += 1
+                            if accepted:
+                                user_team["purse"] -= int(offer)
+                                player["contract_years_remaining"] = int(years)
+                                player["contract_role_expectation"] = role_promise
+                                player["last_retention_fee"] = int(offer)
+                                player["_renewed_this_offseason"] = True
+                                st.session_state.renewal_negotiations.pop(talk_key, None)
+                                st.success(f"{player_name} accepted the {years}-year deal.")
+                            elif rounds >= 3:
+                                st.session_state.renewal_negotiations[talk_key] = {
+                                    "rounds_used": rounds,
+                                    "reason": reason or "The player declined the final offer.",
+                                }
+                                st.warning(f"{player_name} declined after three rounds: {reason or 'the offer did not meet their expectations.'}")
+                            else:
+                                st.session_state.renewal_negotiations[talk_key] = {
+                                    "rounds_used": rounds,
+                                    "counter_fee": max(int(counter_fee), int(offer) + 10),
+                                    "counter_years": int(years),
+                                    "counter_role": counter_role,
+                                    "reason": reason or "I would like a stronger offer.",
+                                }
+                                st.warning(f"{player_name} made a counteroffer. Reason: {reason or 'They want a stronger offer.'}")
+                            st.rerun()
+                    else:
+                        st.warning("Negotiations are over. This player will enter the auction if not renewed.")
+
+                    if st.button(
+                        "Complete Renewal Window",
+                        key=f"complete_renewals_{user_team['team_name']}",
+                    ):
+                        st.session_state.renewal_completed_teams.append(user_team["team_name"])
+                        st.rerun()
+
+            all_humans_done = all(
+                team["team_name"] in set(st.session_state.renewal_completed_teams)
+                for team in renewal_humans
+            )
+            if all_humans_done:
+                st.caption(
+                    "Any contracted player moved by trade keeps their existing contract. "
+                    "A contracted player can reject a trade."
+                )
+                if st.button(
+                    f"🏆 Start Season {st.session_state.season_number + 1} and Pre-season Auction",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    retired = start_new_season()
+                    if retired:
+                        names = ", ".join(r["name"] for r in retired[:8])
+                        more = f" (+{len(retired) - 8} more)" if len(retired) > 8 else ""
+                        st.session_state.match_history.append({
+                            "type": "RETIREMENT",
+                            "date": f"Season {st.session_state.season_number - 1} Offseason",
+                            "headline": f"{len(retired)} player(s) retired: {names}{more}",
+                            "body": "The offseason claims another generation of stars.",
+                        })
+                    st.rerun()
+            elif renewal_humans:
+                st.info("Every human manager must complete their team's renewal window before the new season begins.")
 
         if po["log"]:
             st.markdown("### 📜 Playoff Results")
@@ -2492,6 +2754,18 @@ elif st.session_state.game_stage == "dashboard":
         else:
             st.success("✅ 11 players selected.")
 
+        required_xi = {
+            p["name"] for p in user_team.get("squad", [])
+            if p.get("contract_role_expectation") == "First XI" and player_is_available(p)
+        }
+        missing_required_xi = required_xi - set(selected_names)
+        if missing_required_xi:
+            st.warning(
+                "Contracted First XI promise: include "
+                + ", ".join(sorted(missing_required_xi))
+                + " in the starting lineup."
+            )
+
         bench_names = [n for n in available_name_to_player if n not in selected_names]
         impact_options = ["(None)"] + bench_names
         impact_default = (
@@ -2506,7 +2780,9 @@ elif st.session_state.game_stage == "dashboard":
         )
 
         if st.button(
-            "💾 Save Playing XI", type="primary", disabled=(remaining_count != 0)
+            "💾 Save Playing XI",
+            type="primary",
+            disabled=(remaining_count != 0 or bool(missing_required_xi))
         ):
             user_team["playing_11"] = [name_to_player[n] for n in selected_names]
             user_team["impact_player"] = (
@@ -2532,7 +2808,10 @@ elif st.session_state.game_stage == "dashboard":
                         <span class="p-name">{p['name']}</span>{tag}
                         <span class="p-role">{p['role']}</span>
                     </div>
-                    <div class="p-ratings">BAT {p['batting_rating']} · BOWL {p['bowling_rating']}</div>
+                    <div class="p-ratings">
+                        BAT {p['batting_rating']} · BOWL {p['bowling_rating']} ·
+                        CONTRACT {p.get('contract_years_remaining', 1)}y
+                    </div>
                 </div>""",
                 unsafe_allow_html=True,
             )
@@ -2554,8 +2833,19 @@ elif st.session_state.game_stage == "dashboard":
                     options=[p["name"] for p in squad],
                     key="release_player_select",
                 )
-                if st.button("🚮 Release Player", use_container_width=True):
-                    released = name_to_player[release_name]
+                selected_for_release = name_to_player[release_name]
+                has_active_contract = player_has_contract(selected_for_release)
+                if has_active_contract:
+                    st.caption(
+                        f"{release_name} has {selected_for_release['contract_years_remaining']} "
+                        "year(s) left and cannot be released early. Propose a trade instead."
+                    )
+                if st.button(
+                    "🚮 Release Player",
+                    use_container_width=True,
+                    disabled=has_active_contract,
+                ):
+                    released = selected_for_release
                     user_team["squad"] = [
                         p for p in user_team["squad"] if p["name"] != release_name
                     ]
@@ -2596,7 +2886,7 @@ elif st.session_state.game_stage == "dashboard":
                     disabled=not (can_afford and has_space),
                 ):
                     user_team["purse"] -= fa_player["base_price"]
-                    user_team["squad"].append(fa_player)
+                    user_team["squad"].append(begin_player_contract(fa_player))
                     st.session_state.unsold_pool = [
                         p for p in st.session_state.unsold_pool if p["name"] != fa_player["name"]
                     ]
@@ -2608,7 +2898,7 @@ elif st.session_state.game_stage == "dashboard":
 
     elif st.session_state.current_tab == "Trades":
         st.subheader("🔁 Trade Centre")
-        st.caption("Offer a player plus cash for another team's player. Bot teams evaluate immediately using the same strategic valuation model used in the auction.")
+        st.caption("Trades can happen at any time. Both teams and any contracted player involved must agree; traded players keep their current contract.")
 
         # Pending offers received by this human manager.
         incoming = [o for o in st.session_state.pending_trade_offers if o.get("target_team") == user_team["team_name"]]
@@ -2627,8 +2917,8 @@ elif st.session_state.game_stage == "dashboard":
                 if offer.get("offering_is_ai"):
                     remaining = offer.get("expires_matchday", st.session_state.match_day) - st.session_state.match_day
                     st.warning(
-                        f"⏳ Respond within {max(0, remaining)} more matchday(s) — if you ignore"
-                        f" this, {offering['team_name']} will simply complete the move anyway."
+                        f"⏳ Respond within {max(0, remaining)} more matchday(s). "
+                        "If unanswered, the proposal expires without a transfer."
                     )
                 c1, c2 = st.columns(2)
                 with c1:
@@ -2694,9 +2984,12 @@ elif st.session_state.game_stage == "dashboard":
                             st.session_state.get("current_venue"),
                         )
                         if accepted:
-                            ok, exec_msg = execute_trade(user_team, target_team, offered_player, requested_player, int(cash))
+                            ok, exec_msg = execute_trade(
+                                user_team, target_team, offered_player, requested_player, int(cash)
+                            )
+                            accepted = ok
                             message = message if ok else exec_msg
-                            st.success(message)
+                            (st.success if ok else st.warning)(message)
                         else:
                             st.warning(message)
                         st.session_state.trade_log.append({
